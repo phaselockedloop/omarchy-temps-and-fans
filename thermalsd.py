@@ -7,6 +7,7 @@ import argparse
 import grp
 import json
 import os
+import re
 import signal
 import socketserver
 import threading
@@ -17,6 +18,16 @@ from pathlib import Path
 DEFAULT_CONFIG = Path("/etc/omarchy-thermals/config.json")
 DEFAULT_STATE = Path("/var/lib/omarchy-thermals/state.json")
 DEFAULT_SOCKET = Path("/run/omarchy-thermals/control.sock")
+HWMON_ROOT = Path("/sys/class/hwmon")
+GPU_HWMON_DRIVERS = frozenset({"amdgpu", "radeon", "nouveau", "i915", "xe"})
+PWM_NAME_RE = re.compile(r"^pwm([0-9]+)$")
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
 
 
 def read_number(path: Path) -> float | None:
@@ -26,27 +37,44 @@ def read_number(path: Path) -> float | None:
         return None
 
 
-def hwmon_named(name: str) -> Path | None:
-    for directory in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
-        try:
-            if directory.joinpath("name").read_text().strip() == name:
-                return directory
-        except OSError:
-            pass
+def pwm_channels(directory: Path) -> list[int]:
+    channels = []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return channels
+    for entry in entries:
+        match = PWM_NAME_RE.match(entry.name)
+        if match:
+            channels.append(int(match.group(1)))
+    return sorted(channels)
+
+
+def active_fan_channels(directory: Path) -> list[int]:
+    active = []
+    for channel in pwm_channels(directory):
+        rpm = read_number(directory / f"fan{channel}_input")
+        if rpm is not None and rpm > 0:
+            active.append(channel)
+    return active
+
+
+def hwmon_named(name: str, root: Path = HWMON_ROOT) -> Path | None:
+    for directory in sorted(root.glob("hwmon*")):
+        if read_text(directory / "name") == name:
+            return directory
     return None
 
 
-def discover_controller(preferred: str | None) -> Path | None:
+def discover_controller(preferred: str | None, root: Path = HWMON_ROOT) -> Path | None:
     if preferred:
-        match = hwmon_named(preferred)
-        if match and list(match.glob("pwm[0-9]")):
-            return match
-    candidates = []
-    for directory in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
-        if list(directory.glob("pwm[0-9]")):
-            candidates.append(directory)
-    # Prefer a motherboard controller over a GPU PWM endpoint.
-    return next((item for item in candidates if item.joinpath("name").read_text().strip() != "amdgpu"), candidates[0] if candidates else None)
+        match = hwmon_named(preferred, root=root)
+        return match if match and pwm_channels(match) else None
+    for directory in sorted(root.glob("hwmon*")):
+        name = read_text(directory / "name")
+        if name and name not in GPU_HWMON_DRIVERS and pwm_channels(directory):
+            return directory
+    return None
 
 
 def interpolate(points: list[list[float]], temperature: float) -> int:
@@ -62,9 +90,10 @@ def interpolate(points: list[list[float]], temperature: float) -> int:
 
 
 class Controller:
-    def __init__(self, config_path: Path, state_path: Path):
+    def __init__(self, config_path: Path, state_path: Path, hwmon_root: Path = HWMON_ROOT):
         self.config_path = config_path
         self.state_path = state_path
+        self.hwmon_root = hwmon_root
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.config = json.loads(config_path.read_text())
@@ -103,10 +132,12 @@ class Controller:
             pass
         self.state = defaults
         self.last_error = ""
+        self.role_errors: dict[str, str] = {}
         self.last_temp: float | None = None
         self.last_power: float | None = None
         self.energy_sample: tuple[float, float, float] | None = None
-        self.last_duties = {"cpu": 100, "case": 100}
+        self.last_duties: dict[str, int | None] = {"cpu": None, "case": None}
+        self.original_enable: dict[tuple[str, int], str] = {}
         self.persist()
 
     def persist(self) -> None:
@@ -120,12 +151,12 @@ class Controller:
         source = self.config.get("cpu_temp", {})
         preferred = source.get("hwmon")
         names = [name for name in (preferred, "k10temp", "coretemp", "zenpower") if name]
-        device = next((match for name in dict.fromkeys(names) if (match := hwmon_named(name))), None)
+        device = next((match for name in dict.fromkeys(names) if (match := hwmon_named(name, root=self.hwmon_root))), None)
         raw = read_number(device / source.get("input", "temp1_input")) if device else None
         return None if raw is None else raw / 1000.0
 
     def controller_path(self) -> Path | None:
-        return discover_controller(self.config.get("controller"))
+        return discover_controller(self.config.get("controller"), root=self.hwmon_root)
 
     def update_cpu_power(self) -> None:
         package = None
@@ -152,26 +183,83 @@ class Controller:
         if energy is not None and maximum is not None:
             self.energy_sample = (energy, now, maximum)
 
+    def resolve_channels(self, role: str, controller: Path | None) -> list[int]:
+        raw = self.config.get("fans", {}).get(role)
+        if isinstance(raw, list):
+            return [int(channel) for channel in raw]
+        if isinstance(raw, int):
+            return [raw]
+        if raw in (None, "auto"):
+            if not controller:
+                return []
+            active = active_fan_channels(controller)
+            if not active:
+                return []
+            cpu_channel = 2 if 2 in active else active[0]
+            if role == "cpu":
+                return [cpu_channel]
+            return [channel for channel in active if channel != cpu_channel]
+        return [int(raw)]
+
     def apply_duty(self, role: str, duty: int) -> None:
         controller = self.controller_path()
-        channel = self.config.get("fans", {}).get(role)
-        if not controller or channel is None:
+        if not controller:
+            preferred = self.config.get("controller")
+            if preferred:
+                raise RuntimeError(f"Configured fan controller '{preferred}' not found in /sys/class/hwmon")
+            raise RuntimeError("No motherboard fan controller found in /sys/class/hwmon (load the board hwmon driver, e.g. nct6775 or it87)")
+        channels = self.resolve_channels(role, controller)
+        if not channels:
             raise RuntimeError(f"No {role} fan channel is configured")
-        pwm = controller / f"pwm{int(channel)}"
-        enable = controller / f"pwm{int(channel)}_enable"
-        if not pwm.exists():
-            raise RuntimeError(f"Missing PWM channel: {pwm}")
-        enable.write_text("1\n")
-        pwm.write_text(f"{round(max(0, min(100, duty)) * 255 / 100)}\n")
+        controller_name = read_text(controller / "name") or controller.name
+        pwm_value = round(max(0, min(100, duty)) * 255 / 100)
+        for channel in channels:
+            pwm = controller / f"pwm{channel}"
+            enable = controller / f"pwm{channel}_enable"
+            if not pwm.exists():
+                raise RuntimeError(f"Missing PWM channel: {pwm}")
+            if enable.exists():
+                key = (controller_name, channel)
+                current = read_text(enable)
+                if key not in self.original_enable and current:
+                    self.original_enable[key] = current
+                if current != "1":
+                    enable.write_text("1\n")
+            pwm.write_text(f"{pwm_value}\n")
+
+    def restore_hardware_control(self) -> None:
+        controller = self.controller_path()
+        if not controller:
+            return
+        controller_name = read_text(controller / "name") or controller.name
+        for role in ("cpu", "case"):
+            channels = self.resolve_channels(role, controller)
+            restored_all = bool(channels)
+            for channel in channels:
+                original = self.original_enable.get((controller_name, channel))
+                enable = controller / f"pwm{channel}_enable"
+                if original and original.isdigit() and int(original) >= 2 and enable.exists():
+                    try:
+                        enable.write_text(f"{original}\n")
+                        continue
+                    except OSError:
+                        pass
+                restored_all = False
+            if not restored_all:
+                try:
+                    self.apply_duty(role, 100)
+                except (OSError, RuntimeError):
+                    pass
 
     def control_once(self) -> None:
         with self.lock:
             temperature = self.cpu_temperature()
             self.last_temp = temperature
             self.update_cpu_power()
+            errors: list[str] = []
             if temperature is None:
                 duties = {"cpu": 100, "case": 100}
-                self.last_error = "CPU temperature unavailable; fans forced to 100%"
+                errors.append("CPU temperature unavailable; fans forced to 100%")
             else:
                 changed = False
                 for role in ("cpu", "case"):
@@ -187,22 +275,61 @@ class Controller:
                     else:
                         preset = self.state["presets"].get(self.state.get("active_preset", "silent"), self.state["presets"]["silent"])
                         duties[role] = interpolate(preset[role], temperature)
-                self.last_error = ""
+            self.role_errors = {}
             for role, duty in duties.items():
                 try:
                     self.apply_duty(role, duty)
                     self.last_duties[role] = duty
                 except (OSError, RuntimeError) as error:
-                    self.last_error = str(error)
+                    message = str(error)
+                    self.role_errors[role] = message
+                    errors.append(message)
+                    self.last_duties[role] = None
+            self.last_error = "; ".join(dict.fromkeys(errors))
 
     def fan_info(self, role: str) -> dict:
         controller = self.controller_path()
-        channel = self.config.get("fans", {}).get(role)
-        rpm = read_number(controller / f"fan{channel}_input") if controller and channel is not None else None
+        channels = self.resolve_channels(role, controller)
+        rpms = []
+        hw_duties = []
+        if controller:
+            for channel in channels:
+                rpm = read_number(controller / f"fan{channel}_input")
+                if rpm is not None:
+                    rpms.append(round(rpm))
+                pwm = read_number(controller / f"pwm{channel}")
+                if pwm is not None:
+                    hw_duties.append(round(pwm * 100 / 255))
+        duty = self.last_duties.get(role)
+        if duty is None and hw_duties:
+            duty = hw_duties[0]
+        nonzero_rpms = [value for value in rpms if value > 0]
+        rpm_value = nonzero_rpms[0] if nonzero_rpms else (rpms[0] if rpms else None)
+        mode = self.state["modes"].get(role, "unavailable") if controller and role not in self.role_errors else "unavailable"
         return {
-            "duty": self.last_duties.get(role),
-            "rpm": None if rpm is None else round(rpm),
-            "mode": self.state["modes"].get(role, "unavailable"),
+            "duty": duty,
+            "rpm": rpm_value,
+            "mode": mode,
+            "channels": channels,
+        }
+
+    def status_payload(self, message: str = "", ok: bool = True, error: str | None = None) -> dict:
+        controller = self.controller_path()
+        controller_name = read_text(controller / "name") if controller else None
+        effective_error = self.last_error if error is None else error
+        controllable = controller is not None and len(self.role_errors) < 2
+        return {
+            "ok": ok,
+            "backend": "direct",
+            "controllable": controllable,
+            "controller": controller_name or None,
+            "message": message if ok else "",
+            "cpu_temp": self.last_temp,
+            "cpu_power": self.last_power,
+            "fans": {"cpu": self.fan_info("cpu"), "case": self.fan_info("case")},
+            "active_preset": self.state.get("active_preset", "silent"),
+            "presets": self.state["presets"],
+            "error": effective_error,
         }
 
     def command(self, request: dict) -> dict:
@@ -215,15 +342,23 @@ class Controller:
                 value = max(5, min(100, int(request["value"])))
                 if self.last_temp is not None and self.last_temp >= 85:
                     raise ValueError("Manual control is locked at 85°C")
+                previous_mode = self.state["modes"].get(role, "optimized")
+                previous_manual = self.state["manual"].get(role, value)
                 self.state["manual"][role] = value
                 self.state["modes"][role] = "manual"
-                self.persist()
                 self.control_once()
+                if role in self.role_errors:
+                    self.state["modes"][role] = previous_mode
+                    self.state["manual"][role] = previous_manual
+                    return self.status_payload(ok=False, error=self.role_errors[role])
+                self.persist()
                 message = f"{role.title()} fan held at {value}% until restored"
             elif action == "restore":
                 self.state["modes"] = {"cpu": "optimized", "case": "optimized"}
                 self.persist()
                 self.control_once()
+                if self.last_error:
+                    return self.status_payload(ok=False, error=self.last_error)
                 message = "Optimized CPU-temperature profiles restored"
             elif action == "save":
                 bases = {"cpu": max(5, min(100, int(request["cpu"]))), "case": max(5, min(100, int(request["case"])))}
@@ -234,6 +369,8 @@ class Controller:
                 self.state["modes"] = {"cpu": "optimized", "case": "optimized"}
                 self.persist()
                 self.control_once()
+                if self.last_error:
+                    return self.status_payload(ok=False, error=self.last_error)
                 message = "Optimized profile baselines updated and restored"
             elif action == "select":
                 preset_id = str(request.get("preset", ""))
@@ -243,6 +380,8 @@ class Controller:
                 self.state["modes"] = {"cpu": "optimized", "case": "optimized"}
                 self.persist()
                 self.control_once()
+                if self.last_error:
+                    return self.status_payload(ok=False, error=self.last_error)
                 message = f"{self.state['presets'][preset_id]['name']} profile applied"
             elif action == "preset_save":
                 preset_id = str(request.get("preset", ""))
@@ -276,22 +415,14 @@ class Controller:
                 self.state["modes"] = {"cpu": "optimized", "case": "optimized"}
                 self.persist()
                 self.control_once()
+                if self.last_error:
+                    return self.status_payload(ok=False, error=f"{name} profile saved, but fan control failed: {self.last_error}")
                 message = f"{name} profile saved and applied"
             elif action == "status":
                 message = ""
             else:
                 raise ValueError("Unknown action")
-            return {
-                "ok": True,
-                "backend": "direct",
-                "message": message,
-                "cpu_temp": self.last_temp,
-                "cpu_power": self.last_power,
-                "fans": {"cpu": self.fan_info("cpu"), "case": self.fan_info("case")},
-                "active_preset": self.state.get("active_preset", "silent"),
-                "presets": self.state["presets"],
-                "error": self.last_error,
-            }
+            return self.status_payload(message=message)
 
     def loop(self) -> None:
         while not self.stop_event.is_set():
@@ -346,12 +477,8 @@ def main() -> None:
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
-        # Leaving a low manual PWM behind after uninstall/service failure is unsafe.
-        for role in ("cpu", "case"):
-            try:
-                controller.apply_duty(role, 100)
-            except (OSError, RuntimeError):
-                pass
+        # Restore firmware fan control when captured, otherwise fail safe to 100%.
+        controller.restore_hardware_control()
         server.server_close()
         args.socket.unlink(missing_ok=True)
 

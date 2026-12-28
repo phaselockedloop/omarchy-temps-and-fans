@@ -5,6 +5,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 
 Panel {
   id: root
@@ -14,10 +15,11 @@ Panel {
 
   property var snapshot: ({ ok: false })
   property bool busy: false
+  property bool refreshQueued: false
   property string notice: ""
   property bool noticeError: false
-  property int cpuPreview: snapshot.ok ? snapshot.fans.cpu.duty : 25
-  property int casePreview: snapshot.ok ? snapshot.fans.case.duty : 40
+  property int cpuPreview: 25
+  property int casePreview: 40
   property string selectedPreset: snapshot.ok && snapshot.active_preset ? snapshot.active_preset : "silent"
   property string presetName: "Silent"
   property var editCurves: ({ cpu: [], case: [] })
@@ -26,15 +28,40 @@ Panel {
   readonly property var presetIds: ["default", "full", "silent", "custom"]
   property string focusSection: "cpuFan"
   property bool cursorActive: false
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+  readonly property color urgentColor: root.bar ? root.bar.urgent : Commons.Color.urgent
+  readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property string helperPath: decodeURIComponent(Qt.resolvedUrl("thermalsctl").toString().replace("file://", ""))
-  readonly property real cpuTemp: snapshot.ok && snapshot.cpu.temp !== null ? snapshot.cpu.temp : -1
+  readonly property real cpuTemp: snapshot.ok && snapshot.cpu && snapshot.cpu.temp !== null && snapshot.cpu.temp !== undefined ? snapshot.cpu.temp : -1
   readonly property bool isHot: cpuTemp >= 85
-  readonly property bool manualMode: snapshot.ok && (snapshot.fans.cpu.mode === "manual" || snapshot.fans.case.mode === "manual")
+  readonly property bool controllable: snapshot.ok && snapshot.backend === "direct" && snapshot.controllable === true
+  readonly property bool manualMode: snapshot.ok && snapshot.fans && (snapshot.fans.cpu.mode === "manual" || snapshot.fans.case.mode === "manual")
+  readonly property string activeNotice: root.notice !== "" ? root.notice : (snapshot.ok && snapshot.backend_error ? snapshot.backend_error : "")
+  readonly property bool activeNoticeError: root.notice !== "" ? root.noticeError : Boolean(snapshot.ok && snapshot.backend_error)
 
   function c(value) { return value === null || value === undefined || value < 0 ? "--" : Math.round(value) + "°C" }
   function ghz(value) { return value ? (value / 1000).toFixed(2) + " GHz" : "--" }
+  function fanInfo(role) {
+    return snapshot.ok && snapshot.fans && snapshot.fans[role] ? snapshot.fans[role] : null
+  }
+  function fanDuty(role) {
+    var info = fanInfo(role)
+    return info && info.duty !== null && info.duty !== undefined ? Number(info.duty) : null
+  }
+  function fanRpm(role) {
+    var info = fanInfo(role)
+    return info && info.rpm !== null && info.rpm !== undefined ? Number(info.rpm) : null
+  }
+  function roleControllable(role) {
+    var info = fanInfo(role)
+    return root.controllable && info !== null && info.mode !== "unavailable"
+  }
   function refresh() {
-    if (!statusProc.running) statusProc.running = true
+    if (statusProc.running) {
+      refreshQueued = true
+      return
+    }
+    statusProc.running = true
   }
   function preset(id) { return snapshot.presets && snapshot.presets[id] ? snapshot.presets[id] : ({ name: id, cpu: [], case: [] }) }
   function syncPresetEditor() {
@@ -43,13 +70,20 @@ Panel {
     editCurves = { cpu: JSON.parse(JSON.stringify(selected.cpu || [])), case: JSON.parse(JSON.stringify(selected.case || [])) }
   }
   function selectPreset(id) {
+    if (!root.controllable || root.busy) return
     selectedPreset = id
     editingDirty = false
     syncPresetEditor()
     runAction(["select", id])
   }
+  function stageCurvePoint(role, index, temperature, duty) {
+    if (!editCurves[role] || index < 0 || index >= editCurves[role].length) return
+    editCurves[role][index] = [Math.round(temperature), Math.round(duty)]
+    editingDirty = true
+  }
   function changeCurvePoint(role, index, temperature, duty) {
     var next = { cpu: JSON.parse(JSON.stringify(editCurves.cpu || [])), case: JSON.parse(JSON.stringify(editCurves.case || [])) }
+    if (!next[role] || index < 0 || index >= next[role].length) return
     next[role][index] = [Math.round(temperature), Math.round(duty)]
     editCurves = next
     editingDirty = true
@@ -66,12 +100,14 @@ Panel {
     editingDirty = true
   }
   function savePreset() {
+    if (!root.controllable || root.busy) return
     runAction(["preset-save", selectedPreset, presetName, JSON.stringify(editCurves.cpu), JSON.stringify(editCurves.case)])
     editingDirty = false
   }
   function runAction(args) {
     if (actionProc.running) return
     notice = ""
+    noticeError = false
     busy = true
     actionProc.command = [helperPath].concat(args)
     actionProc.running = true
@@ -82,15 +118,17 @@ Panel {
     focusSection = sections[Math.max(0, Math.min(sections.length - 1, index + (dy > 0 ? 1 : -1)))]
   }
   function adjustCurrent(dx) {
-    if (focusSection === "cpuFan") {
+    if (root.busy || root.isHot) return
+    if (focusSection === "cpuFan" && root.roleControllable("cpu")) {
       cpuPreview = Math.max(5, Math.min(100, cpuPreview + dx * 5))
       runAction(["manual", "cpu", String(cpuPreview)])
-    } else if (focusSection === "caseFan") {
+    } else if (focusSection === "caseFan" && root.roleControllable("case")) {
       casePreview = Math.max(5, Math.min(100, casePreview + dx * 5))
       runAction(["manual", "case", String(casePreview)])
     }
   }
   function activateCurrent() {
+    if (!root.controllable || root.busy) return
     if (focusSection === "restore") selectPreset(selectedPreset)
   }
 
@@ -126,11 +164,13 @@ Panel {
             root.snapshot = data
             if (!root.editingDirty) root.syncPresetEditor()
             if (!wasDragging && !root.busy) {
-              root.cpuPreview = data.fans.cpu.duty
-              root.casePreview = data.fans.case.duty
+              var cpuDuty = root.fanDuty("cpu")
+              var caseDuty = root.fanDuty("case")
+              if (cpuDuty !== null) root.cpuPreview = cpuDuty
+              if (caseDuty !== null) root.casePreview = caseDuty
             }
           } else {
-            root.notice = data.error || "Unable to read CoolerControl"
+            root.notice = data.error || "Unable to read thermal sensors"
             root.noticeError = true
           }
         } catch (error) {
@@ -146,6 +186,10 @@ Panel {
         root.noticeError = true
       }
     }
+    onRunningChanged: if (!running && root.refreshQueued) {
+      root.refreshQueued = false
+      statusProc.running = true
+    }
   }
 
   Component.onCompleted: root.refresh()
@@ -155,7 +199,7 @@ Panel {
     function toggle(): void { root.toggle() }
     function refresh(): void { root.refresh() }
     function state(): string { return JSON.stringify(root.snapshot) }
-    function message(): string { return root.notice }
+    function message(): string { return root.activeNotice }
   }
 
   Process {
@@ -165,8 +209,17 @@ Panel {
       onStreamFinished: {
         try {
           var data = JSON.parse(String(text || "{}"))
-          root.notice = data.message || data.error || "Fan control updated"
-          root.noticeError = !data.ok
+          if (data.ok) {
+            root.notice = data.message || "Fan control updated"
+            root.noticeError = false
+            if (data.fans) {
+              if (data.fans.cpu && data.fans.cpu.duty !== null && data.fans.cpu.duty !== undefined) root.cpuPreview = Number(data.fans.cpu.duty)
+              if (data.fans.case && data.fans.case.duty !== null && data.fans.case.duty !== undefined) root.casePreview = Number(data.fans.case.duty)
+            }
+          } else {
+            root.notice = data.error || "Fan control failed"
+            root.noticeError = true
+          }
         } catch (error) {
           root.notice = "Fan control did not return a valid response"
           root.noticeError = true
@@ -187,7 +240,7 @@ Panel {
     active: root.isHot
     useActiveColor: true
     tooltipText: root.snapshot.ok
-      ? "CPU " + root.c(root.snapshot.cpu.temp) + " · " + root.snapshot.fans.cpu.rpm + " RPM"
+      ? "CPU " + root.c(root.snapshot.cpu.temp) + (root.fanRpm("cpu") !== null ? " · " + root.fanRpm("cpu") + " RPM" : "")
       : "Thermals & Fans"
     onPressed: function(mouseButton) { root.toggle() }
   }
@@ -229,27 +282,32 @@ Panel {
           PanelHero {
             title: "Thermals & Fans"
             meta: root.snapshot.ok
-              ? (root.snapshot.backend !== "direct" ? "Telemetry only · install control service" : (root.manualMode ? "Manual · held until restored" : (root.preset(root.selectedPreset).name || "Profile") + " · direct hwmon"))
+              ? (root.snapshot.backend !== "direct"
+                ? "Telemetry only · install control service"
+                : (!root.controllable
+                  ? "No fan controller · check hwmon driver"
+                  : (root.manualMode ? "Manual · held until restored" : (root.preset(root.selectedPreset).name || "Profile") + " · " + (root.snapshot.controller || "direct hwmon"))))
               : "Reading hardware sensors"
             detail: root.c(root.cpuTemp)
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+            foreground: root.fg
+            fontFamily: root.fontFamily
             iconComponent: Component {
               Text {
+                textFormat: Text.PlainText
                 text: "󰔏"
-                color: root.isHot ? root.bar.urgent : root.bar.foreground
-                font.family: root.bar.fontFamily
+                color: root.isHot ? root.urgentColor : root.fg
+                font.family: root.fontFamily
                 font.pixelSize: Style.font.display
               }
             }
           }
 
-          PanelSeparator { foreground: root.bar.foreground }
+          PanelSeparator { foreground: root.fg }
 
           Column {
             width: parent.width
             spacing: Style.space(7)
-            PanelSectionHeader { text: "TEMPERATURES"; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily }
+            PanelSectionHeader { text: "TEMPERATURES"; foreground: root.fg; fontFamily: root.fontFamily }
             StatRow { label: "CPU Tctl"; value: root.snapshot.ok ? root.c(root.snapshot.cpu.temp) : "--" }
             Repeater {
               model: root.snapshot.ok ? root.snapshot.gpus : []
@@ -258,7 +316,7 @@ Panel {
                 property var gpu: modelData
                 width: panelColumn.width
                 spacing: Style.space(4)
-                Text { text: parent.gpu.name; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
+                Text { textFormat: Text.PlainText; text: parent.gpu.name; color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
                 Repeater {
                   model: parent.gpu.temps
                   StatRow { required property var modelData; label: "  " + modelData.label; value: root.c(modelData.value) }
@@ -279,19 +337,19 @@ Panel {
             StatRow { label: "Motherboard sensors"; value: root.snapshot.ok ? root.c(root.snapshot.board.temp1) + "  ·  " + root.c(root.snapshot.board.temp2) : "--" }
           }
 
-          PanelSeparator { foreground: root.bar.foreground }
+          PanelSeparator { foreground: root.fg }
 
           Column {
             width: parent.width
             spacing: Style.space(7)
-            PanelSectionHeader { text: "CPU STATE"; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily }
+            PanelSectionHeader { text: "CPU STATE"; foreground: root.fg; fontFamily: root.fontFamily }
             StatRow { label: "Usage"; value: root.snapshot.ok ? root.snapshot.cpu.load.toFixed(1) + "%" : "--" }
             StatRow { label: "Clock average"; value: root.snapshot.ok ? root.ghz(root.snapshot.cpu.freq_avg) : "--" }
             StatRow { label: "Clock range"; value: root.snapshot.ok ? root.ghz(root.snapshot.cpu.freq_min) + " – " + root.ghz(root.snapshot.cpu.freq_max) : "--" }
             StatRow { label: "Package power"; value: root.snapshot.ok && root.snapshot.cpu.power !== null ? root.snapshot.cpu.power.toFixed(1) + " W" : "--" }
           }
 
-          PanelSeparator { foreground: root.bar.foreground }
+          PanelSeparator { foreground: root.fg }
 
           Column {
             width: parent.width
@@ -300,12 +358,17 @@ Panel {
             Item {
               width: parent.width
               implicitHeight: fanHeader.implicitHeight
-              PanelSectionHeader { id: fanHeader; text: "FAN CONTROL"; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily; anchors.left: parent.left }
+              PanelSectionHeader { id: fanHeader; text: "FAN CONTROL"; foreground: root.fg; fontFamily: root.fontFamily; anchors.left: parent.left }
               Text {
+                textFormat: Text.PlainText
                 anchors.right: parent.right
-                text: root.busy ? "APPLYING…" : (root.snapshot.backend !== "direct" ? "READ ONLY" : (root.manualMode ? "MANUAL" : "OPTIMIZED"))
-                color: Qt.darker(root.bar.foreground, 1.4)
-                font.family: root.bar.fontFamily
+                text: root.busy
+                  ? "APPLYING…"
+                  : (root.snapshot.backend !== "direct"
+                    ? "READ ONLY"
+                    : (!root.controllable ? "NO CONTROLLER" : (root.manualMode ? "MANUAL" : "OPTIMIZED")))
+                color: !root.controllable && root.snapshot.backend === "direct" ? root.urgentColor : Qt.darker(root.fg, 1.4)
+                font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
               }
@@ -314,8 +377,9 @@ Panel {
             FanSlider {
               id: cpuFanRow
               title: "CPU fan"
-              duty: root.cpuPreview
-              rpm: root.snapshot.ok ? root.snapshot.fans.cpu.rpm : 0
+              duty: root.fanDuty("cpu") !== null || root.roleControllable("cpu") ? root.cpuPreview : null
+              rpm: root.fanRpm("cpu")
+              controllable: root.roleControllable("cpu")
               minimum: 5
               hasCursor: root.cursorActive && root.focusSection === "cpuFan"
               onHovered: function() { root.cursorActive = true; root.focusSection = "cpuFan" }
@@ -326,8 +390,9 @@ Panel {
             FanSlider {
               id: caseFanRow
               title: "Case fan"
-              duty: root.casePreview
-              rpm: root.snapshot.ok ? root.snapshot.fans.case.rpm : 0
+              duty: root.fanDuty("case") !== null || root.roleControllable("case") ? root.casePreview : null
+              rpm: root.fanRpm("case")
+              controllable: root.roleControllable("case")
               minimum: 5
               hasCursor: root.cursorActive && root.focusSection === "caseFan"
               onHovered: function() { root.cursorActive = true; root.focusSection = "caseFan" }
@@ -335,7 +400,7 @@ Panel {
               onCommitted: function(value) { root.casePreview = value; root.runAction(["manual", "case", String(value)]) }
             }
 
-            PanelSectionHeader { text: "PROFILE"; foreground: root.bar.foreground; fontFamily: root.bar.fontFamily }
+            PanelSectionHeader { text: "PROFILE"; foreground: root.fg; fontFamily: root.fontFamily }
             Flow {
               width: parent.width
               spacing: Style.space(6)
@@ -345,9 +410,10 @@ Panel {
                   required property string modelData
                   text: root.preset(modelData).name
                   selected: root.selectedPreset === modelData
+                  enabled: root.controllable && !root.busy
                   bordered: true
-                  foreground: root.bar.foreground
-                  fontFamily: root.bar.fontFamily
+                  foreground: root.fg
+                  fontFamily: root.fontFamily
                   onClicked: root.selectPreset(modelData)
                 }
               }
@@ -357,8 +423,8 @@ Panel {
               width: parent.width
               text: root.curveEditorOpen ? "Hide curve editor" : "Edit fan curves"
               bordered: true
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+              foreground: root.fg
+              fontFamily: root.fontFamily
               onClicked: root.curveEditorOpen = !root.curveEditorOpen
             }
 
@@ -373,28 +439,29 @@ Panel {
                   id: presetNameField
                   Layout.fillWidth: true
                   text: root.presetName
-                  color: root.bar.foreground
+                  color: root.fg
                   placeholderText: "Preset name"
                   selectByMouse: true
-                  onTextChanged: root.presetName = text
+                  onTextEdited: root.presetName = text
                 }
                 Button {
                   text: "Save profile"
                   iconText: "󰆓"
                   bordered: true
-                  enabled: root.snapshot.ok && root.snapshot.backend === "direct" && !root.busy && root.presetName.trim() !== ""
-                  foreground: root.bar.foreground
-                  fontFamily: root.bar.fontFamily
+                  enabled: root.controllable && !root.busy && root.presetName.trim() !== ""
+                  foreground: root.fg
+                  fontFamily: root.fontFamily
                   onClicked: root.savePreset()
                 }
               }
               CurveEditor { role: "cpu"; title: "CPU curve"; points: root.editCurves.cpu }
               CurveEditor { role: "case"; title: "Case curve"; points: root.editCurves.case }
               Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 text: "Each curve is interpolated between points. Keep the first point at 0°C; later temperatures must increase."
-                color: Qt.darker(root.bar.foreground, 1.5)
-                font.family: root.bar.fontFamily
+                color: Qt.darker(root.fg, 1.5)
+                font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.Wrap
               }
@@ -408,30 +475,32 @@ Panel {
                 text: "Restore selected"
                 iconText: "󰑐"
                 bordered: true
-                enabled: root.snapshot.ok && root.snapshot.backend === "direct" && !root.busy
+                enabled: root.controllable && !root.busy
                 hasCursor: root.cursorActive && root.focusSection === "restore"
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
+                foreground: root.fg
+                fontFamily: root.fontFamily
                 onHovered: function(on) { if (on) { root.cursorActive = true; root.focusSection = "restore" } }
                 onClicked: root.selectPreset(root.selectedPreset)
               }
             }
 
             Text {
+              textFormat: Text.PlainText
               width: parent.width
-              visible: root.notice !== ""
-              text: root.notice
-              color: root.noticeError ? root.bar.urgent : Qt.darker(root.bar.foreground, 1.35)
-              font.family: root.bar.fontFamily
+              visible: root.activeNotice !== ""
+              text: root.activeNotice
+              color: root.activeNoticeError ? root.urgentColor : Qt.darker(root.fg, 1.35)
+              font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
             }
 
             Text {
+              textFormat: Text.PlainText
               width: parent.width
               text: "Manual settings stay active until you restore a profile. At 85°C the selected profile takes over automatically for safety."
-              color: Qt.darker(root.bar.foreground, 1.5)
-              font.family: root.bar.fontFamily
+              color: Qt.darker(root.fg, 1.5)
+              font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
             }
@@ -446,15 +515,16 @@ Panel {
     property string value: ""
     width: parent ? parent.width : 0
     implicitHeight: Math.max(statLabel.implicitHeight, statValue.implicitHeight)
-    Text { id: statLabel; anchors.left: parent.left; text: parent.label; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.body }
-    Text { id: statValue; anchors.right: parent.right; text: parent.value; color: Qt.darker(root.bar.foreground, 1.3); font.family: root.bar.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
+    Text { id: statLabel; textFormat: Text.PlainText; anchors.left: parent.left; text: parent.label; color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.body }
+    Text { id: statValue; textFormat: Text.PlainText; anchors.right: parent.right; text: parent.value; color: Qt.darker(root.fg, 1.3); font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
   }
 
   component FanSlider: Column {
     id: fanControl
     property string title: ""
-    property int duty: 0
-    property int rpm: 0
+    property var duty: null
+    property var rpm: null
+    property bool controllable: false
     property int minimum: 5
     property bool hasCursor: false
     property alias dragging: fanSlider.dragging
@@ -466,14 +536,25 @@ Panel {
     Item {
       width: parent.width
       implicitHeight: Math.max(fanName.implicitHeight, fanValue.implicitHeight)
-      Text { id: fanName; anchors.left: parent.left; text: fanControl.title; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
-      Text { id: fanValue; anchors.right: parent.right; text: fanControl.duty + "%  ·  " + fanControl.rpm + " RPM"; color: Qt.darker(root.bar.foreground, 1.3); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+      Text { id: fanName; textFormat: Text.PlainText; anchors.left: parent.left; text: fanControl.title; color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
+      Text {
+        id: fanValue
+        textFormat: Text.PlainText
+        anchors.right: parent.right
+        text: (fanControl.duty !== null && fanControl.duty !== undefined ? fanControl.duty + "%" : "--")
+          + "  ·  "
+          + (fanControl.rpm !== null && fanControl.rpm !== undefined ? fanControl.rpm + " RPM" : "-- RPM")
+        color: Qt.darker(root.fg, 1.3)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
     }
     CursorSurface {
       width: parent.width
       height: fanSlider.implicitHeight + Style.spacing.controlGap
       hasCursor: fanControl.hasCursor
-      foreground: root.bar.foreground
+      foreground: root.fg
       outline: true
       PanelSlider {
         id: fanSlider
@@ -486,8 +567,8 @@ Panel {
         step: 5
         integer: true
         tickCount: 5
-        value: fanControl.duty
-        enabled: root.snapshot.ok && root.snapshot.backend === "direct" && !root.busy && root.cpuTemp < 85
+        value: fanControl.duty !== null && fanControl.duty !== undefined ? Number(fanControl.duty) : fanControl.minimum
+        enabled: fanControl.controllable && !root.busy && root.cpuTemp < 85
         onMoved: function(value) { fanControl.previewChanged(Math.round(value / 5) * 5) }
         onReleased: function(value) { fanControl.committed(Math.round(value / 5) * 5) }
       }
@@ -502,7 +583,7 @@ Panel {
     property var points: []
     width: parent ? parent.width : 0
     spacing: Style.space(5)
-    Text { text: curveEditor.title; color: root.bar.foreground; font.family: root.bar.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
+    Text { textFormat: Text.PlainText; text: curveEditor.title; color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
     Repeater {
       model: curveEditor.points.length
       Column {
@@ -515,9 +596,10 @@ Panel {
           height: Style.space(32)
           spacing: Style.space(3)
           Text {
+            textFormat: Text.PlainText
             text: "Point " + (index + 1)
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
+            color: root.fg
+            font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             font.bold: true
             Layout.preferredWidth: Style.space(54)
@@ -532,17 +614,23 @@ Panel {
               Layout.preferredHeight: Style.space(32)
               Layout.minimumHeight: Style.space(32)
               text: String(point[0])
-              color: root.bar.foreground
+              color: root.fg
               enabled: index > 0
               selectByMouse: true
               horizontalAlignment: TextInput.AlignHCenter
               validator: IntValidator { bottom: index > 0 ? curveEditor.points[index - 1][0] + 1 : 0; top: index + 1 < curveEditor.points.length ? curveEditor.points[index + 1][0] - 1 : 100 }
+              onTextEdited: {
+                var value = Number(text)
+                var dutyValue = Number(dutyField.text)
+                if (acceptableInput && !isNaN(value) && !isNaN(dutyValue)) root.stageCurvePoint(curveEditor.role, index, value, dutyValue)
+              }
               onEditingFinished: {
                 var value = Number(text)
-                if (!isNaN(value)) root.changeCurvePoint(curveEditor.role, index, value, point[1])
+                var dutyValue = Number(dutyField.text)
+                if (!isNaN(value)) root.changeCurvePoint(curveEditor.role, index, value, !isNaN(dutyValue) ? dutyValue : point[1])
               }
             }
-            Text { text: "°C"; color: Qt.darker(root.bar.foreground, 1.35); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption }
+            Text { textFormat: Text.PlainText; text: "°C"; color: Qt.darker(root.fg, 1.35); font.family: root.fontFamily; font.pixelSize: Style.font.caption }
           }
           RowLayout {
             spacing: Style.space(5)
@@ -554,16 +642,22 @@ Panel {
               Layout.preferredHeight: Style.space(32)
               Layout.minimumHeight: Style.space(32)
               text: String(point[1])
-              color: root.bar.foreground
+              color: root.fg
               selectByMouse: true
               horizontalAlignment: TextInput.AlignHCenter
               validator: IntValidator { bottom: 5; top: 100 }
+              onTextEdited: {
+                var value = Number(text)
+                var tempValue = Number(temperatureField.text)
+                if (acceptableInput && !isNaN(value) && !isNaN(tempValue)) root.stageCurvePoint(curveEditor.role, index, tempValue, value)
+              }
               onEditingFinished: {
                 var value = Number(text)
-                if (!isNaN(value)) root.changeCurvePoint(curveEditor.role, index, point[0], value)
+                var tempValue = Number(temperatureField.text)
+                if (!isNaN(value)) root.changeCurvePoint(curveEditor.role, index, !isNaN(tempValue) ? tempValue : point[0], value)
               }
             }
-            Text { text: "%"; color: Qt.darker(root.bar.foreground, 1.35); font.family: root.bar.fontFamily; font.pixelSize: Style.font.caption }
+            Text { textFormat: Text.PlainText; text: "%"; color: Qt.darker(root.fg, 1.35); font.family: root.fontFamily; font.pixelSize: Style.font.caption }
           }
         }
       }
@@ -573,8 +667,8 @@ Panel {
       text: "Add point"
       bordered: true
       enabled: curveEditor.points.length < 8 && curveEditor.points.length > 0 && curveEditor.points[curveEditor.points.length - 1][0] < 100
-      foreground: root.bar.foreground
-      fontFamily: root.bar.fontFamily
+      foreground: root.fg
+      fontFamily: root.fontFamily
       onClicked: root.addCurvePoint(curveEditor.role)
     }
   }

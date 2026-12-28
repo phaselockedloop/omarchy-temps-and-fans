@@ -41,9 +41,11 @@ sudo ./install-service --replace-coolercontrol
 
 ## Configuration
 
-The service discovers changing `/sys/class/hwmon/hwmon*` numbers by driver name on every update. Copy and edit `config.example.json` as `/etc/omarchy-thermals/config.json` when the defaults do not match the motherboard. `fans.cpu` and `fans.case` are the numeric portions of `pwmN`/`fanN_input`.
+`install-service` probes standard in-tree Super I/O hwmon modules (`nct6775`, `nct6683`, `it87`) if no motherboard PWM controller is already loaded, persists a working module to `/etc/modules-load.d/omarchy-thermals.conf`, and detects active fan channels when creating `/etc/omarchy-thermals/config.json`. Pass `--detect-config` to re-detect the controller and active fan channels on an existing install, or `--no-probe-driver` to skip module probing.
 
-Manual duties range from 5–100% and persist until **Restore selected** is selected. At 85°C, manual mode is cancelled and the selected CPU-temperature curves take over. If the CPU sensor disappears, both configured fans are forced to 100%.
+The service discovers changing `/sys/class/hwmon/hwmon*` numbers by driver name on every update. Edit `/etc/omarchy-thermals/config.json` when the defaults do not match the motherboard. `fans.cpu` and `fans.case` accept a channel number (`2`), a list of channels (`[3, 4]`) for multiple case fans, or `"auto"`.
+
+Manual duties range from 5–100% and persist until **Restore selected** is selected. At 85°C, manual mode is cancelled and the selected CPU-temperature curves take over. If the CPU sensor disappears, both configured fans are forced to 100%. On service shutdown, firmware fan control (`pwmN_enable`) is restored when captured, otherwise fans fall back to 100%.
 
 ## Fan profiles
 

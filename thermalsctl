@@ -13,6 +13,8 @@ from pathlib import Path
 
 
 SOCKET = Path("/run/omarchy-thermals/control.sock")
+GPU_HWMON_DRIVERS = frozenset({"amdgpu", "radeon", "nouveau", "i915", "xe"})
+PWM_NAME_RE = re.compile(r"^pwm([0-9]+)$")
 
 
 def number(path: Path) -> float | None:
@@ -134,6 +136,13 @@ def backend_status() -> dict:
         return {"ok": False, "backend": "unavailable", "error": str(error), "fans": {}}
 
 
+def has_pwm_channels(path: Path) -> bool:
+    try:
+        return any(PWM_NAME_RE.match(entry.name) for entry in path.iterdir())
+    except OSError:
+        return False
+
+
 def collect() -> dict:
     devices = hwmons()
     cpu_device = next((item for item in devices if item["name"] in ("k10temp", "coretemp", "zenpower")), None)
@@ -151,11 +160,20 @@ def collect() -> dict:
             continue
         model = text(item["path"] / "device/model", "NVMe")
         nvmes.append({"name": model.replace("_", " "), "temp": temperature(item["path"])})
-    controller = next((item for item in devices if list(item["path"].glob("pwm[0-9]")) and item["name"] != "amdgpu"), None)
+    backend = backend_status()
+    backend_controller = backend.get("controller")
+    controller = (
+        next((item for item in devices if item["name"] == backend_controller), None)
+        if backend_controller
+        else next((item for item in devices if item["name"] not in GPU_HWMON_DRIVERS and has_pwm_channels(item["path"])), None)
+    )
     board = []
     if controller:
-        board = [value for path in sorted(controller["path"].glob("temp*_input")) if (value := temperature(controller["path"], path.name)) is not None]
-    backend = backend_status()
+        board = [
+            value
+            for path in sorted(controller["path"].glob("temp*_input"))
+            if (value := temperature(controller["path"], path.name)) is not None and 0.0 < value < 120.0
+        ]
     if backend.get("cpu_power") is not None:
         power = backend["cpu_power"]
     fans = backend.get("fans") or {}
@@ -170,12 +188,19 @@ def collect() -> dict:
                     pwm = number(controller["path"] / f"pwm{channel}")
                     readable.append({"duty": None if pwm is None else round(pwm * 100 / 255), "rpm": round(rpm), "mode": "unavailable"})
         fans = {
-            "cpu": readable[0] if readable else {"duty": 0, "rpm": 0, "mode": "unavailable"},
-            "case": readable[1] if len(readable) > 1 else {"duty": 0, "rpm": 0, "mode": "unavailable"},
+            "cpu": readable[0] if readable else {"duty": None, "rpm": None, "mode": "unavailable"},
+            "case": readable[1] if len(readable) > 1 else {"duty": None, "rpm": None, "mode": "unavailable"},
         }
+    controllable = (
+        bool(backend["controllable"])
+        if "controllable" in backend
+        else (backend.get("backend") == "direct" and not backend.get("error"))
+    )
     return {
         "ok": True,
         "backend": backend.get("backend", "unavailable"),
+        "controllable": controllable,
+        "controller": backend_controller or (controller["name"] if controller else None),
         "backend_error": backend.get("error", ""),
         "active_preset": backend.get("active_preset", "silent"),
         "presets": backend.get("presets", {}),

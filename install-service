@@ -2,13 +2,27 @@
 set -euo pipefail
 
 if (( EUID != 0 )); then
-  echo "Run with sudo: sudo ./install-service [--replace-coolercontrol]" >&2
+  echo "Run with sudo: sudo ./install-service [--replace-coolercontrol] [--detect-config] [--no-probe-driver]" >&2
   exit 1
 fi
 
 plugin_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 replace_coolercontrol=false
-[[ ${1:-} == "--replace-coolercontrol" ]] && replace_coolercontrol=true
+detect_config=false
+probe_driver=true
+
+for arg in "$@"; do
+  case "$arg" in
+    --replace-coolercontrol) replace_coolercontrol=true ;;
+    --detect-config) detect_config=true ;;
+    --no-probe-driver) probe_driver=false ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      echo "Usage: sudo ./install-service [--replace-coolercontrol] [--detect-config] [--no-probe-driver]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if systemctl is-active --quiet coolercontrold.service && ! $replace_coolercontrol; then
   echo "CoolerControl is active and may own the same PWM channels." >&2
@@ -16,11 +30,113 @@ if systemctl is-active --quiet coolercontrold.service && ! $replace_coolercontro
   exit 1
 fi
 
+find_board_controller() {
+  python3 - <<'PY'
+import re
+from pathlib import Path
+
+GPU = {"amdgpu", "radeon", "nouveau", "i915", "xe"}
+PWM_RE = re.compile(r"^pwm([0-9]+)$")
+for directory in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    try:
+        name = (directory / "name").read_text().strip()
+        if name and name not in GPU and any(PWM_RE.match(p.name) for p in directory.iterdir()):
+            print(name)
+            break
+    except OSError:
+        pass
+PY
+}
+
+controller_name=$(find_board_controller || true)
+if [[ -z "$controller_name" ]] && $probe_driver; then
+  for mod in nct6775 nct6683 it87; do
+    modinfo "$mod" >/dev/null 2>&1 || continue
+    grep -q "^${mod//-/_} " /proc/modules && continue
+    if modprobe "$mod" 2>/dev/null; then
+      controller_name=$(find_board_controller || true)
+      if [[ -n "$controller_name" ]]; then
+        install -d -m755 /etc/modules-load.d
+        printf "# Managed by omarchy-thermals\n%s\n" "$mod" > /etc/modules-load.d/omarchy-thermals.conf
+        echo "Loaded kernel module $mod (detected hwmon controller: $controller_name)"
+        break
+      fi
+      modprobe -r "$mod" 2>/dev/null || true
+    fi
+  done
+fi
+
 install -Dm755 "$plugin_dir/thermalsd.py" /usr/local/libexec/omarchy-thermalsd
 install -Dm644 "$plugin_dir/omarchy-thermals.service" /etc/systemd/system/omarchy-thermals.service
 install -d -m755 /etc/omarchy-thermals
-if [[ ! -e /etc/omarchy-thermals/config.json ]]; then
-  install -m644 "$plugin_dir/config.example.json" /etc/omarchy-thermals/config.json
+
+if [[ ! -e /etc/omarchy-thermals/config.json ]] || $detect_config; then
+  python3 - "$plugin_dir/config.example.json" /etc/omarchy-thermals/config.json <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+example_path = Path(sys.argv[1])
+target_path = Path(sys.argv[2])
+config = json.loads(target_path.read_text()) if target_path.exists() else json.loads(example_path.read_text())
+
+GPU = {"amdgpu", "radeon", "nouveau", "i915", "xe"}
+PWM_RE = re.compile(r"^pwm([0-9]+)$")
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+def read_number(path: Path) -> float | None:
+    try:
+        return float(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+controller = None
+cpu_hwmon = None
+for directory in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    name = read_text(directory / "name")
+    if name in ("k10temp", "coretemp", "zenpower") and cpu_hwmon is None:
+        cpu_hwmon = name
+    if controller is None and name and name not in GPU:
+        pwms = sorted(int(m.group(1)) for p in directory.iterdir() if (m := PWM_RE.match(p.name)))
+        if pwms:
+            controller = (name, directory, pwms)
+
+if cpu_hwmon:
+    config.setdefault("cpu_temp", {})["hwmon"] = cpu_hwmon
+
+if controller:
+    name, directory, pwms = controller
+    config["controller"] = name
+    active = []
+    for ch in pwms:
+        rpm = read_number(directory / f"fan{ch}_input")
+        if rpm is not None and rpm > 0:
+            active.append(ch)
+    if active:
+        cpu_ch = 2 if 2 in active else active[0]
+        case_chs = [ch for ch in active if ch != cpu_ch]
+        fans = {"cpu": cpu_ch}
+        if len(case_chs) == 1:
+            fans["case"] = case_chs[0]
+        elif len(case_chs) > 1:
+            fans["case"] = case_chs
+        else:
+            fallback = next((ch for ch in pwms if ch != cpu_ch), cpu_ch)
+            fans["case"] = fallback
+        config["fans"] = fans
+    print(f"Configured controller '{name}' with fans={config['fans']} (active channels: {active})")
+else:
+    print("Warning: no motherboard PWM controller found in /sys/class/hwmon", file=sys.stderr)
+
+target_path.write_text(json.dumps(config, indent=2) + "\n")
+PY
+  chmod 0644 /etc/omarchy-thermals/config.json
 fi
 
 systemctl daemon-reload
@@ -29,4 +145,22 @@ if $replace_coolercontrol && systemctl list-unit-files coolercontrold.service >/
 fi
 systemctl enable omarchy-thermals.service
 systemctl restart omarchy-thermals.service
+
+for _ in 1 2 3 4 5 6; do
+  [[ -S /run/omarchy-thermals/control.sock ]] && break
+  sleep 0.5
+done
+
 echo "Installed omarchy-thermals.service"
+if [[ -S /run/omarchy-thermals/control.sock ]]; then
+  "$plugin_dir/thermalsctl" status | python3 - <<'PY'
+import json, sys
+data = json.load(sys.stdin)
+print(f"Controller: {data.get('controller') or 'none'} (controllable={data.get('controllable')})")
+for role in ("cpu", "case"):
+    fan = data.get("fans", {}).get(role, {})
+    print(f"  {role}: duty={fan.get('duty')}% rpm={fan.get('rpm')} mode={fan.get('mode')} channels={fan.get('channels')}")
+if data.get("backend_error"):
+    print(f"Warning: {data['backend_error']}", file=sys.stderr)
+PY
+fi
