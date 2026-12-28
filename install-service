@@ -153,9 +153,10 @@ done
 
 echo "Installed omarchy-thermals.service"
 if [[ -S /run/omarchy-thermals/control.sock ]]; then
-  "$plugin_dir/thermalsctl" status | python3 - <<'PY'
+  status_json=$("$plugin_dir/thermalsctl" status)
+  python3 - "$status_json" <<'PY'
 import json, sys
-data = json.load(sys.stdin)
+data = json.loads(sys.argv[1])
 print(f"Controller: {data.get('controller') or 'none'} (controllable={data.get('controllable')})")
 for role in ("cpu", "case"):
     fan = data.get("fans", {}).get(role, {})
